@@ -1,5 +1,12 @@
 add_subdirectory(gia)
 
+add_executable(lutcover_test lutcover.c)
+if(ABC_USE_NAMESPACE)
+    set_source_files_properties(lutcover.c PROPERTIES LANGUAGE CXX)
+endif()
+target_link_libraries(lutcover_test PRIVATE libabc)
+add_test(NAME lutcover COMMAND lutcover_test)
+
 if(UNIX)
     add_test(NAME acec_output_coverage
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/acec_output_coverage.sh $<TARGET_FILE:abc>)

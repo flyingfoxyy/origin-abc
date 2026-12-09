@@ -1574,6 +1574,7 @@ extern Gia_Man_t *         Drf_ManRefactorWithStop( Gia_Man_t * pGia, int fKeepL
 extern void                If2_ManSetDefaultPars( If2_Par_t * pPars );
 extern Gia_Man_t *         If2_ManPerformMappingTimed( Gia_Man_t * pGia, If2_Par_t * pPars, abctime Deadline );
 extern Gia_Man_t *         If2_ManPerformMapping( Gia_Man_t * pGia, If2_Par_t * pPars );
+extern int                 Gia_ManLutCover( Gia_Man_t * pGia, int nLutSize, int nCutsMax, int nRootsMax, int nRounds, int fVerbose );
 //=== giaIf3.c ============================================================
 extern void                If3_ManSetDefaultPars( If3_Par_t * pPars );
 extern Gia_Man_t *         If3_ManPerformMappingTimed( Gia_Man_t * pGia, If3_Par_t * pPars, abctime Deadline );

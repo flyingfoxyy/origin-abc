@@ -2658,6 +2658,421 @@ Gia_Man_t * If2_ManPerformMapping( Gia_Man_t * pGia, If2_Par_t * pPars )
     return If2_ManPerformMappingTimed(pGia, pPars, 0);
 }
 
+enum { IF2_COVER_ROOTS = 4, IF2_COVER_TRIALS = 4096 };
+
+typedef struct If2_Cover_t_
+{
+    If2_Man_t * p;
+    int Roots[IF2_COVER_ROOTS], Combs[IF2_COVER_ROOTS+1];
+    If2_Cut_t Old[IF2_COVER_ROOTS], Trial[IF2_COVER_ROOTS], Best[IF2_COVER_ROOTS];
+    word Masks[IF2_COVER_ROOTS][IF2_CUT_MAX+1];
+    int nRoots, Area, BestArea, Depth, nTrials, BaseArea, fCached, fBestLocal;
+} If2_Cover_t;
+
+static int If2_CoverRef( If2_Man_t * p, int Id, int fAdd )
+{
+    int i, Leaf, Area = 0;
+    if ( fAdd )
+    {
+        if ( p->pRefs[Id]++ ) return 0;
+    }
+    else
+    {
+        assert(p->pRefs[Id] > 0);
+        if ( --p->pRefs[Id] ) return 0;
+    }
+    if ( !If2_ObjIsNode(p, Id) ) return 0;
+    Vec_IntClear(p->vStack);
+    for ( ; ; )
+    {
+        If2_Cut_t * Cut = If2_ObjBest(p, Id);
+        Area += fAdd ? 1 : -1;
+        for ( i = 0; i < Cut->nLeaves; i++ )
+        {
+            Leaf = Cut->Leaves[i];
+            if ( fAdd )
+            {
+                if ( p->pRefs[Leaf]++ ) continue;
+            }
+            else
+            {
+                assert(p->pRefs[Leaf] > 0);
+                if ( --p->pRefs[Leaf] ) continue;
+            }
+            if ( If2_ObjIsNode(p, Leaf) ) Vec_IntPush(p->vStack, Leaf);
+        }
+        if ( !Vec_IntSize(p->vStack) ) break;
+        Id = Vec_IntPop(p->vStack);
+    }
+    return Area;
+}
+
+static void If2_CoverSwitch( If2_Cover_t * s, If2_Cut_t * Cuts )
+{
+    If2_Man_t * p = s->p;
+    int Adds[IF2_COVER_ROOTS * IF2_LEAF_MAX], nAdds = 0;
+    int i, k, j;
+    // Pins keep dependent roots alive while their cuts change.
+    for ( i = 0; i < s->nRoots; i++ ) s->Area += If2_CoverRef(p, s->Roots[i], 1);
+    for ( i = 0; i < s->nRoots; i++ )
+    {
+        If2_Cut_t * Cut = If2_ObjBest(p, s->Roots[i]);
+        for ( k = j = 0; k < Cut->nLeaves || j < Cuts[i].nLeaves; )
+        {
+            if ( j == Cuts[i].nLeaves || (k < Cut->nLeaves && Cut->Leaves[k] < Cuts[i].Leaves[j]) )
+                s->Area += If2_CoverRef(p, Cut->Leaves[k++], 0);
+            else if ( k == Cut->nLeaves || Cuts[i].Leaves[j] < Cut->Leaves[k] )
+                Adds[nAdds++] = Cuts[i].Leaves[j++];
+            else
+                k++, j++;
+        }
+    }
+    for ( i = 0; i < s->nRoots; i++ ) *If2_ObjBest(p, s->Roots[i]) = Cuts[i];
+    for ( i = 0; i < nAdds; i++ ) s->Area += If2_CoverRef(p, Adds[i], 1);
+    for ( i = 0; i < s->nRoots; i++ ) s->Area += If2_CoverRef(p, s->Roots[i], 0);
+}
+
+static int If2_CoverDepth( If2_Man_t * p )
+{
+    Gia_Obj_t * Obj;
+    int Id, i, Depth = 0;
+    Gia_ManForEachAnd(p->pGia, Obj, Id)
+    {
+        If2_Cut_t * Cut = If2_ObjBest(p, Id);
+        Cut->Delay = 0;
+        for ( i = 0; i < Cut->nLeaves; i++ )
+            Cut->Delay = Abc_MaxFloat(Cut->Delay, If2_ObjBest(p, Cut->Leaves[i])->Delay);
+        Cut->Delay += 1;
+    }
+    Gia_ManForEachCo(p->pGia, Obj, i)
+        Depth = Abc_MaxInt(Depth, (int)If2_ObjBest(p, Gia_ObjFaninId0p(p->pGia, Obj))->Delay);
+    return Depth;
+}
+
+static int If2_CoverLocalDepth( If2_Cover_t * s )
+{
+    If2_Man_t * p = s->p;
+    int i, k;
+    // Fixed feasible levels also bound newly activated cones and dependent roots.
+    for ( i = 0; i < s->nRoots; i++ )
+        for ( k = 0; k < s->Trial[i].nLeaves; k++ )
+            if ( p->pRequired[s->Trial[i].Leaves[k]] + 1 > p->pRequired[s->Roots[i]] ) return 0;
+    return 1;
+}
+
+static int If2_CoverCache( If2_Cover_t * s )
+{
+    If2_Man_t * p = s->p;
+    int Palette[64], nPalette = 0, Area = s->Area;
+    int i, j, k, Id, Leaf, Bin, Group, fCached = 1;
+    Vec_IntClear(p->vAreaNodes);
+    p->nAreaGroups = 0;
+    for ( i = 0; i < s->nRoots; i++ )
+        for ( j = 0; j <= p->pCounts[s->Roots[i]]; j++ )
+        {
+            If2_Cut_t * Cut = j ? If2_ObjCuts(p, s->Roots[i])+j-1 : s->Old+i;
+            word Mask = 0;
+            for ( k = 0; k < Cut->nLeaves; k++ )
+            {
+                Leaf = Cut->Leaves[k];
+                if ( !p->pLocalMask[Leaf] )
+                {
+                    if ( nPalette == 64 ) goto cleanup;
+                    p->pLocalMask[Leaf] = (word)1 << nPalette;
+                    Palette[nPalette++] = Leaf;
+                }
+                Mask |= p->pLocalMask[Leaf];
+            }
+            s->Masks[i][j] = Mask;
+        }
+    for ( i = 0; i < s->nRoots; i++ ) Area += If2_CoverRef(p, s->Roots[i], 1);
+    for ( i = 0; i < s->nRoots; i++ )
+        for ( k = 0; k < s->Old[i].nLeaves; k++ ) Area += If2_CoverRef(p, s->Old[i].Leaves[k], 0);
+    s->BaseArea = Area;
+    for ( i = 0; i < s->nRoots; i++ )
+        if ( p->pRefs[s->Roots[i]] == 1 ) fCached = 0;
+    if ( fCached )
+    {
+        Vec_IntClear(p->vStack);
+        for ( i = 0; i < nPalette; i++ )
+            if ( !p->pRefs[Palette[i]] && If2_ObjIsNode(p, Palette[i]) ) Vec_IntPush(p->vStack, Palette[i]);
+        while ( Vec_IntSize(p->vStack) )
+        {
+            If2_Cut_t * Cut;
+            Id = Vec_IntPop(p->vStack);
+            if ( Id < 0 ) { Vec_IntPush(p->vAreaNodes, -Id); continue; }
+            if ( p->pAreaSeen[Id] ) continue;
+            p->pAreaSeen[Id] = 1;
+            Vec_IntPush(p->vStack, -Id);
+            Cut = If2_ObjBest(p, Id);
+            for ( k = 0; k < Cut->nLeaves; k++ )
+            {
+                Leaf = Cut->Leaves[k];
+                if ( !p->pRefs[Leaf] && If2_ObjIsNode(p, Leaf) && !p->pAreaSeen[Leaf] ) Vec_IntPush(p->vStack, Leaf);
+            }
+        }
+        memset(p->AreaHash, -1, sizeof(p->AreaHash));
+        for ( i = Vec_IntSize(p->vAreaNodes)-1; i >= 0; i-- )
+        {
+            If2_Cut_t * Cut;
+            word Mask;
+            Id = Vec_IntEntry(p->vAreaNodes, i);
+            Cut = If2_ObjBest(p, Id);
+            Mask = p->pLocalMask[Id];
+            for ( k = 0; k < Cut->nLeaves; k++ )
+                if ( p->pAreaSeen[Cut->Leaves[k]] ) p->pLocalMask[Cut->Leaves[k]] |= Mask;
+            Bin = (int)((Mask * ABC_CONST(0x9e3779b97f4a7c15)) >> 56);
+            for ( ; p->AreaHash[Bin] >= 0 && p->AreaMasks[p->AreaHash[Bin]] != Mask; Bin = (Bin+1)&255 ) {}
+            Group = p->AreaHash[Bin];
+            if ( Group < 0 )
+            {
+                if ( p->nAreaGroups == 128 ) { fCached = 0; break; }
+                Group = p->AreaHash[Bin] = p->nAreaGroups++;
+                p->AreaMasks[Group] = Mask;
+                p->AreaCounts[Group] = 0;
+            }
+            p->AreaCounts[Group]++;
+        }
+    }
+    for ( i = 0; i < s->nRoots; i++ )
+        for ( k = 0; k < s->Old[i].nLeaves; k++ ) Area += If2_CoverRef(p, s->Old[i].Leaves[k], 1);
+    for ( i = 0; i < s->nRoots; i++ ) Area += If2_CoverRef(p, s->Roots[i], 0);
+    assert(Area == s->Area);
+    s->fCached = fCached;
+cleanup:
+    Vec_IntForEachEntry(p->vAreaNodes, Id, i)
+    {
+        p->pAreaSeen[Id] = 0;
+        p->pLocalMask[Id] = 0;
+    }
+    for ( i = 0; i < nPalette; i++ ) p->pLocalMask[Palette[i]] = 0;
+    return s->fCached;
+}
+
+static void If2_CoverSearch( If2_Cover_t * s, int Pos, word Mask )
+{
+    If2_Man_t * p = s->p;
+    int i;
+    if ( s->nTrials >= IF2_COVER_TRIALS ) return;
+    if ( s->fCached )
+    {
+        int Area = s->BaseArea;
+        for ( i = 0; i < p->nAreaGroups && Area < s->BestArea; i++ )
+            if ( Mask & p->AreaMasks[i] ) Area += p->AreaCounts[i];
+        if ( Area >= s->BestArea )
+        {
+            s->nTrials += Abc_MinInt(s->Combs[Pos], IF2_COVER_TRIALS-s->nTrials);
+            return;
+        }
+    }
+    if ( Pos >= s->nRoots || Pos >= IF2_COVER_ROOTS )
+    {
+        s->nTrials++;
+        If2_CoverSwitch(s, s->Trial);
+        if ( s->Area < s->BestArea )
+        {
+            int fLocal = If2_CoverLocalDepth(s);
+            if ( fLocal || If2_CoverDepth(p) <= s->Depth )
+            {
+                s->BestArea = s->Area;
+                s->fBestLocal = fLocal;
+                memcpy(s->Best, s->Trial, sizeof(If2_Cut_t)*s->nRoots);
+            }
+        }
+        If2_CoverSwitch(s, s->Old);
+        return;
+    }
+    s->Trial[Pos] = s->Old[Pos];
+    If2_CoverSearch(s, Pos+1, Mask | s->Masks[Pos][0]);
+    for ( i = 0; i < p->pCounts[s->Roots[Pos]]; i++ )
+    {
+        If2_Cut_t * Cut = If2_ObjCuts(p, s->Roots[Pos])+i;
+        if ( Cut->nLeaves == s->Old[Pos].nLeaves &&
+             !memcmp(Cut->Leaves, s->Old[Pos].Leaves, sizeof(int)*Cut->nLeaves) ) continue;
+        s->Trial[Pos] = *Cut;
+        If2_CoverSearch(s, Pos+1, Mask | s->Masks[Pos][i+1]);
+    }
+}
+
+static int If2_CoverTry( If2_Man_t * p, int * Roots, int nRoots, int * Area, int Depth, double * Trials )
+{
+    If2_Cover_t s;
+    int i;
+    memset(&s, 0, sizeof(s));
+    s.p = p;
+    s.nRoots = nRoots;
+    s.Area = s.BestArea = *Area;
+    s.Depth = Depth;
+    for ( i = 0; i < nRoots; i++ )
+    {
+        s.Roots[i] = Roots[i];
+        s.Old[i] = s.Best[i] = *If2_ObjBest(p, Roots[i]);
+    }
+    s.Combs[nRoots] = 1;
+    for ( i = nRoots-1; i >= 0; i-- )
+    {
+        int k, nCuts = 1;
+        for ( k = 0; k < p->pCounts[Roots[i]]; k++ )
+        {
+            If2_Cut_t * Cut = If2_ObjCuts(p, Roots[i])+k;
+            nCuts += Cut->nLeaves != s.Old[i].nLeaves ||
+                     memcmp(Cut->Leaves, s.Old[i].Leaves, sizeof(int)*Cut->nLeaves) != 0;
+        }
+        s.Combs[i] = Abc_MinInt(IF2_COVER_TRIALS, nCuts*s.Combs[i+1]);
+    }
+    If2_CoverCache(&s);
+    If2_CoverSearch(&s, 0, 0);
+    assert(s.Area == *Area);
+    *Trials += s.nTrials;
+    if ( s.BestArea == *Area ) return 0;
+    If2_CoverSwitch(&s, s.Best);
+    assert(s.Area == s.BestArea);
+    *Area = s.Area;
+    if ( !s.fBestLocal )
+    {
+        i = If2_CoverDepth(p);
+        assert(i <= Depth);
+        for ( i = 0; i < Gia_ManObjNum(p->pGia); i++ ) p->pRequired[i] = If2_ObjBest(p, i)->Delay;
+    }
+    return 1;
+}
+
+int Gia_ManLutCover( Gia_Man_t * pGia, int nLutSize, int nCutsMax, int nRootsMax, int nRounds, int fVerbose )
+{
+    If2_Man_t Man, * p = &Man;
+    If2_Par_t Pars;
+    Gia_Obj_t * Obj;
+    Vec_Wec_t * Fanouts;
+    Vec_Int_t * Map;
+    int Id, i, k, r, Leaf, Area = 0, Initial, Depth, nSingle, nJoint;
+    double Trials = 0;
+    if ( !pGia || !Gia_ManHasMapping(pGia) || nLutSize < 2 || nLutSize > 6 ||
+         nCutsMax < 1 || nCutsMax > IF2_CUT_MAX || nRootsMax < 1 || nRootsMax > IF2_COVER_ROOTS || nRounds < 1 ) return -1;
+    if ( pGia->pManTime || Gia_ManBufNum(pGia) || Gia_ManHasChoices(pGia) || Gia_ManMuxNum(pGia) ||
+         pGia->vCiArrs || pGia->vInArrs || pGia->vCoReqs || pGia->vOutReqs || pGia->vCoArrs || pGia->vCoAttrs ||
+         pGia->vPacking || pGia->vConfigs || pGia->vConfigs2 || pGia->vCellMapping )
+    {
+        Abc_Print(-1, "&lutcover requires an ordinary LUT mapping without boxes, choices, or timing/packing constraints.\n");
+        return -1;
+    }
+    if ( Gia_ManLutSizeMax(pGia) > nLutSize )
+    {
+        Abc_Print(-1, "&lutcover: input LUTs exceed -K.\n");
+        return -1;
+    }
+    if ( (size_t)Gia_ManObjNum(pGia) > ((size_t)-1)/sizeof(If2_Cut_t)/nCutsMax ) return -1;
+    memset(p, 0, sizeof(*p));
+    If2_ManSetDefaultPars(&Pars);
+    Pars.nLutSize = nLutSize;
+    Pars.nCutsMax = nCutsMax;
+    p->pGia = pGia;
+    p->pPars = &Pars;
+    p->pCuts = ABC_ALLOC(If2_Cut_t, (size_t)Gia_ManObjNum(pGia)*nCutsMax);
+    p->pBest = ABC_CALLOC(If2_Cut_t, Gia_ManObjNum(pGia));
+    p->pCounts = ABC_CALLOC(unsigned char, Gia_ManObjNum(pGia));
+    p->pRefs = ABC_CALLOC(int, Gia_ManObjNum(pGia));
+    p->pRequired = ABC_ALLOC(float, Gia_ManObjNum(pGia));
+    p->pInvRefs = ABC_ALLOC(float, Gia_ManObjNum(pGia));
+    p->vStack = Vec_IntAlloc(128);
+    p->vAreaNodes = Vec_IntAlloc(128);
+    p->pAreaSeen = ABC_CALLOC(unsigned char, Gia_ManObjNum(pGia));
+    p->pLocalMask = ABC_CALLOC(word, Gia_ManObjNum(pGia));
+    for ( i = 0; i < Gia_ManObjNum(pGia); i++ )
+    {
+        p->pRequired[i] = IF2_INFINITY;
+        p->pInvRefs[i] = 1;
+    }
+    If2_CutUnit(If2_ObjBest(p, 0), 0);
+    If2_ObjBest(p, 0)->nLeaves = 1;
+    If2_ObjBest(p, 0)->Leaves[0] = 0;
+    If2_ObjBest(p, 0)->Sign = If2_LeafSign(0);
+    *If2_ObjCuts(p, 0) = *If2_ObjBest(p, 0);
+    p->pCounts[0] = 1;
+    Gia_ManForEachCi(pGia, Obj, i)
+    {
+        Id = Gia_ObjId(pGia, Obj);
+        If2_CutUnit(If2_ObjBest(p, Id), Id);
+        *If2_ObjCuts(p, Id) = *If2_ObjBest(p, Id);
+        p->pCounts[Id] = 1;
+    }
+    Gia_ManForEachAnd(pGia, Obj, Id) If2_ObjMap(p, Id);
+    Gia_ManForEachLut(pGia, Id)
+    {
+        If2_Cut_t * Cut = If2_ObjBest(p, Id);
+        Cut->nLeaves = Gia_ObjLutSize(pGia, Id);
+        Gia_LutForEachFanin(pGia, Id, Leaf, k) Cut->Leaves[k] = Leaf;
+        for ( k = 1; k < Cut->nLeaves; k++ )
+            for ( i = k; i > 0 && Cut->Leaves[i] < Cut->Leaves[i-1]; i-- )
+                ABC_SWAP(int, Cut->Leaves[i], Cut->Leaves[i-1]);
+    }
+    Gia_ManForEachCo(pGia, Obj, i) Area += If2_CoverRef(p, Gia_ObjFaninId0p(pGia, Obj), 1);
+    Initial = Gia_ManLutNum(pGia);
+    Depth = If2_CoverDepth(p);
+    for ( i = 0; i < Gia_ManObjNum(pGia); i++ ) p->pRequired[i] = If2_ObjBest(p, i)->Delay;
+    for ( r = 0; r < nRounds; r++ )
+    {
+        nSingle = nJoint = 0;
+        Gia_ManForEachAnd(pGia, Obj, Id)
+            if ( p->pRefs[Id] ) nSingle += If2_CoverTry(p, &Id, 1, &Area, Depth, &Trials);
+        Fanouts = Vec_WecStart(Gia_ManObjNum(pGia));
+        Gia_ManForEachAnd(pGia, Obj, Id)
+            if ( p->pRefs[Id] )
+                for ( k = 0; k < If2_ObjBest(p, Id)->nLeaves; k++ )
+                    Vec_WecPushUnique(Fanouts, If2_ObjBest(p, Id)->Leaves[k], Id);
+        Gia_ManForEachAnd(pGia, Obj, Id)
+        {
+            int Roots[IF2_COVER_ROOTS], nRoots = 0;
+            Vec_Int_t * Fans = Vec_WecEntry(Fanouts, Id);
+            if ( !p->pRefs[Id] || Vec_IntSize(Fans) < 2 || Vec_IntSize(Fans) > nRootsMax ) continue;
+            Vec_IntForEachEntry(Fans, Leaf, i)
+            {
+                If2_Cut_t * Cut = If2_ObjBest(p, Leaf);
+                if ( !p->pRefs[Leaf] ) continue;
+                for ( k = 0; k < Cut->nLeaves; k++ ) if ( Cut->Leaves[k] == Id ) break;
+                if ( k < Cut->nLeaves ) Roots[nRoots++] = Leaf;
+            }
+            if ( nRoots > 1 ) nJoint += If2_CoverTry(p, Roots, nRoots, &Area, Depth, &Trials);
+        }
+        Vec_WecFree(Fanouts);
+        if ( fVerbose ) Abc_Print(1, "Lutcover round %d: LUTs %d, single %d, joint %d, trials %.0f\n",
+                                  r+1, Area, nSingle, nJoint, Trials);
+        if ( !nSingle && !nJoint ) break;
+    }
+    if ( Area < Initial )
+    {
+        Map = Vec_IntStart(Gia_ManObjNum(pGia));
+        Gia_ManForEachAnd(pGia, Obj, Id)
+        {
+            If2_Cut_t * Cut = If2_ObjBest(p, Id);
+            if ( !p->pRefs[Id] ) continue;
+            Vec_IntWriteEntry(Map, Id, Vec_IntSize(Map));
+            Vec_IntPush(Map, Cut->nLeaves);
+            for ( k = 0; k < Cut->nLeaves; k++ ) Vec_IntPush(Map, Cut->Leaves[k]);
+            Vec_IntPush(Map, Id);
+        }
+        Vec_IntFree(pGia->vMapping);
+        pGia->vMapping = Map;
+        Vec_IntFreeP(&pGia->vEdge1);
+        Vec_IntFreeP(&pGia->vEdge2);
+        Vec_WecFreeP(&pGia->vMapping2);
+        Vec_WecFreeP(&pGia->vFanouts2);
+        pGia->MappedArea = Area;
+        pGia->MappedDelay = If2_CoverDepth(p);
+        Gia_ManMappingVerify(pGia);
+    }
+    ABC_FREE(p->pCuts);
+    ABC_FREE(p->pBest);
+    ABC_FREE(p->pCounts);
+    ABC_FREE(p->pRefs);
+    ABC_FREE(p->pRequired);
+    ABC_FREE(p->pInvRefs);
+    Vec_IntFree(p->vStack);
+    Vec_IntFree(p->vAreaNodes);
+    ABC_FREE(p->pAreaSeen);
+    ABC_FREE(p->pLocalMask);
+    return Initial-Area;
+}
+
 ////////////////////////////////////////////////////////////////////////
 ///                       END OF FILE                                ///
 ////////////////////////////////////////////////////////////////////////

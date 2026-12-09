@@ -68,6 +68,7 @@ static int Abc_CommandAbc9Pack               ( Abc_Frame_t * pAbc, int argc, cha
 static int Abc_CommandAbc9Edge               ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9SatLut             ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9LutAbsorb          ( Abc_Frame_t * pAbc, int argc, char ** argv );
+static int Abc_CommandAbc9LutCover           ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9LNetMap            ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Unmap              ( Abc_Frame_t * pAbc, int argc, char ** argv );
 static int Abc_CommandAbc9Trace              ( Abc_Frame_t * pAbc, int argc, char ** argv );
@@ -123,6 +124,7 @@ void Abc_InitMapLut( Abc_Frame_t * pAbc )
     Cmd_CommandAdd( pAbc, "ABC9",         "&edge",         Abc_CommandAbc9Edge,         0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&satlut",       Abc_CommandAbc9SatLut,       0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&lutabsorb",    Abc_CommandAbc9LutAbsorb,    0 );
+    Cmd_CommandAdd( pAbc, "ABC9",         "&lutcover",     Abc_CommandAbc9LutCover,     0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&lnetmap",      Abc_CommandAbc9LNetMap,      0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&unmap",        Abc_CommandAbc9Unmap,        0 );
     Cmd_CommandAdd( pAbc, "ABC9",         "&trace",        Abc_CommandAbc9Trace,        0 );
@@ -3828,6 +3830,61 @@ usage:
   SeeAlso     []
 
 ***********************************************************************/
+int Abc_CommandAbc9LutCover( Abc_Frame_t * pAbc, int argc, char ** argv )
+{
+    Gia_Man_t * pGia = pAbc->pGia;
+    int c, nLutSize = 6, nCutsMax = 8, nRootsMax = 3, nRounds = 2, fVerbose = 0;
+    int Initial, Depth, Removed;
+    char * End;
+    long Value;
+    Extra_UtilGetoptReset();
+    while ( (c = Extra_UtilGetopt(argc, argv, "KCNRvh")) != EOF )
+    {
+        switch ( c )
+        {
+        case 'K':
+        case 'C':
+        case 'N':
+        case 'R':
+            if ( globalUtilOptind >= argc ) goto usage;
+            Value = strtol(argv[globalUtilOptind], &End, 10);
+            if ( End == argv[globalUtilOptind] || *End || Value < 1 || Value > 1000 ) goto usage;
+            globalUtilOptind++;
+            if ( c == 'K' ) { if ( Value < 2 || Value > 6 ) goto usage; nLutSize = (int)Value; }
+            if ( c == 'C' ) { if ( Value > 32 ) goto usage; nCutsMax = (int)Value; }
+            if ( c == 'N' ) { if ( Value > 4 ) goto usage; nRootsMax = (int)Value; }
+            if ( c == 'R' ) nRounds = (int)Value;
+            break;
+        case 'v': fVerbose ^= 1; break;
+        default: goto usage;
+        }
+    }
+    if ( globalUtilOptind != argc ) goto usage;
+    if ( !pGia || !Gia_ManHasMapping(pGia) )
+    {
+        Abc_Print(-1, "&lutcover requires a LUT-mapped GIA. Run &if -K 6 first.\n");
+        return 1;
+    }
+    Initial = Gia_ManLutNum(pGia);
+    Depth = Gia_ManLutLevel(pGia, NULL);
+    Removed = Gia_ManLutCover(pGia, nLutSize, nCutsMax, nRootsMax, nRounds, fVerbose);
+    if ( Removed < 0 ) return 1;
+    Abc_Print(1, "lutcover: K=%d C=%d N=%d R=%d  LUTs %d -> %d (-%d)  levels %d -> %d\n",
+              nLutSize, nCutsMax, nRootsMax, nRounds, Initial, Gia_ManLutNum(pGia), Removed,
+              Depth, Gia_ManLutLevel(pGia, NULL));
+    return 0;
+usage:
+    Abc_Print(-2, "usage: &lutcover [-KCNR num] [-vh]\n");
+    Abc_Print(-2, "\t           jointly selects cuts for LUT roots without increasing network depth\n");
+    Abc_Print(-2, "\t-K num   : maximum LUT inputs, 2..6 [default = 6]\n");
+    Abc_Print(-2, "\t-C num   : candidate cuts per AIG node, 1..32 [default = 8]\n");
+    Abc_Print(-2, "\t-N num   : maximum jointly optimized roots, 1..4 [default = 3]\n");
+    Abc_Print(-2, "\t-R num   : number of recovery passes, 1..1000 [default = 2]\n");
+    Abc_Print(-2, "\t-v       : print accepted single and joint moves and trial counts\n");
+    Abc_Print(-2, "\t-h       : print command usage\n");
+    return 1;
+}
+
 int Abc_CommandAbc9If2( Abc_Frame_t * pAbc, int argc, char ** argv )
 {
     If2_Par_t Pars, * pPars = &Pars;
